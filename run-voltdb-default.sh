@@ -1,0 +1,76 @@
+#!/bin/bash
+set -euo pipefail
+set -x
+
+WKLD_LIST=(a) # b c d e f)
+PING_IP=10.10.20.254   # IP to validate VM network
+PING_RETRIES=5            # max ping attempts before giving up
+MIGRATION_TIMEOUT=60      # seconds to wait for new qemu-system PID
+
+trap 'pkill -f "^promo " 2>/dev/null || true
+      screen -wipe >/dev/null 2>&1 || true' EXIT
+
+# ─── Helper functions ──────────────────────────────────────────────────────────
+launch_src_vm() {
+    local session=$1
+    screen -dmS "$session" \
+        ./apps/controller qemu-precopy src apps/vm-boot/voltdb.exp 4 60G vm_src.txt 1000000
+}
+
+wait_for_ping() {
+    local tries=0
+    until ping -c1 -W2 "$PING_IP" >/dev/null 2>&1; do
+        ((tries++))
+        [[ $tries -ge $PING_RETRIES ]] && return 1
+        sleep 20
+    done
+}
+
+wait_for_migration() {
+    local old_pid=$1
+    local elapsed=0
+    while (( elapsed < MIGRATION_TIMEOUT )); do
+        if pgrep qemu-system | grep -v "$old_pid" >/dev/null; then
+            return 0
+        fi
+        sleep 1
+        ((elapsed++))
+    done
+    return 1
+}
+
+# ─── Main loop ─────────────────────────────────────────────────────────────────
+for wkld in "${WKLD_LIST[@]}"; do
+    SRC_SESSION="vm_src_${wkld}"
+    DST_SESSION="vm_dst_${wkld}"
+    BAK_SESSION="vm_backup_${wkld}"
+
+    # Clean any stale screen sessions
+    screen -S "$SRC_SESSION" -X quit 2>/dev/null || true
+    screen -S "$DST_SESSION" -X quit 2>/dev/null || true
+    screen -S "$BAK_SESSION" -X quit 2>/dev/null || true
+
+    # -------- Launch source VM with network verification ----------------------
+    until launch_src_vm "$SRC_SESSION" && wait_for_ping; do
+        echo "Ping failed; restarting source VM."
+        ./scripts/my_kill.sh
+        screen -S "$SRC_SESSION" -X quit 2>/dev/null || true
+    done
+    src_pid=$(pgrep qemu-system | head -n1)
+
+    # -------- Workload --------------------------------------------------------
+
+    ssh daberg1 "cd /home/jonggyu/nfs/ && ./load_tpcc.sh"
+    sleep 10
+
+    { ssh daberg1 "cd /home/jonggyu/nfs/ && ./run_tpcc.sh 300 500 5000" | tee "NOMIG_voltdb_perf.dat"; } &
+    wkld_pid=$!
+    sleep 100
+
+    sleep 200  # workload run time
+
+    # -------- Teardown --------------------------------------------------------
+    ./scripts/my_kill.sh
+    ssh daberg1 "pkill -ef tpcc"
+done
+
